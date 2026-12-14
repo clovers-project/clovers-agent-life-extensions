@@ -12,7 +12,13 @@ from clovers_agent.session import InputTag
 from clovers_agent.embedding import batch_similarity
 from clovers_agent.utils import load_jsonl, save_jsonl, to_b64url
 from clovers_agent.config import CONFIG as AGENT_CONFIG
-from clovers_agent.constants import ON_CHAT
+from clovers_agent.constants import (
+    ON_CHAT,
+    USER_TAG_START,
+    USER_TAG_END,
+    ASSISTANT_TAG_START,
+    ASSISTANT_TAG_END,
+)
 from .constants import KEY_STICKER_PACK, SEND_STICKER_PROMPT
 from ..base import TOOLS, CONFIG
 from typing import cast
@@ -114,7 +120,7 @@ async def _(
     file = STIKER_PACK / name
     await event.send("image", file.read_text())
     session = agent.current_session(turn.session_id)
-    session.record_history(InputTag.ASSISTANT, f"发送了贴纸 [{desc}]", session.last_active_time)
+    session.after_history.append((InputTag.ASSISTANT, f"发送了贴纸 [{desc}]", session.last_active_time))
     if stop_after_send:
         session.complete_session()
     return "OK"
@@ -177,10 +183,26 @@ if REF_VOICE and chat_config.mimo_tts.api_key:
             return "语音生成失败：返回的音频为空。"
         await event.send("voice", audio_bytes)
         session = agent.current_session(turn.session_id)
-        session.record_history(InputTag.ASSISTANT, f"发送了语音消息 [{content}]", session.last_active_time)
+        session.after_history.append((InputTag.ASSISTANT, f"发送了语音消息 [{content}]", session.last_active_time))
         if stop_after_send:
             session.complete_session()
         return "OK"
+
+
+def dialog(tip: str, nickname: str, ask: str, reply: str):
+    return "".join(
+        (
+            tip,
+            "\n",
+            USER_TAG_START.format(nickname),
+            ask,
+            USER_TAG_END,
+            "\n",
+            ASSISTANT_TAG_START,
+            reply,
+            ASSISTANT_TAG_END,
+        )
+    )
 
 
 @TOOLS.register(
@@ -191,16 +213,15 @@ if REF_VOICE and chat_config.mimo_tts.api_key:
 )
 async def _(agent: CloversAgent, turn: Turn, event: Event, message: str):
     if not event.group_id:
-        return "发送失败：目标回话即为当前会话"
+        return "发送失败：目标会话即为当前会话"
     target = agent.current_session(f"private-{event.user_id}")
     timestamp = agent.current_session(turn.session_id).last_active_time
 
     async def send():
         async with target.execute_lock, target.aside_lock:
             await event.send("private_message", {"user_id": event.user_id, "data": Result("text", message)})
-            content = f"{event.message}\n（本条消息来自[{turn.session_id}];该消息触发了一条私聊消息;当前回话[{target.session_id}]）"
-            target.record_history(event.nickname, content, timestamp)
-            target.record_history(InputTag.ASSISTANT, message, timestamp)
+            tips = f"本条消息来自[{turn.session_id}];该消息触发了一条私聊消息;当前会话[{target.session_id}]"
+            target.message_history.append((InputTag.TIPS, dialog(tips, event.nickname, event.message, message), timestamp))
 
     asyncio.create_task(send())
     return "OK"
@@ -217,16 +238,15 @@ async def _(agent: CloversAgent, turn: Turn, event: Event, message: str):
 )
 async def _(agent: CloversAgent, turn: Turn, event: Event, group_id: str, message: str):
     if group_id == event.group_id:
-        return "发送失败：目标回话即为当前会话"
+        return "发送失败：目标会话即为当前会话"
     target = agent.current_session(group_id)
     timestamp = agent.current_session(turn.session_id).last_active_time
 
     async def send():
         async with target.execute_lock, target.aside_lock:
             await event.send("group_message", {"group_id": group_id, "data": Result("text", message)})
-            content = f"{event.message}\n（本条消息来自[{turn.session_id}];该消息触发了一条跨群消息;当前回话[{target.session_id}]）"
-            target.record_history(event.nickname, content, timestamp)
-            target.record_history(InputTag.ASSISTANT, message, timestamp)
+            tips = f"本条消息来自[{turn.session_id}];该消息触发了一条跨群消息;当前会话[{target.session_id}]"
+            target.message_history.append((InputTag.TIPS, dialog(tips, event.nickname, event.message, message), timestamp))
 
     asyncio.create_task(send())
     return "OK"
